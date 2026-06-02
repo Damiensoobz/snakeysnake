@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Snake</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+
+    body {
+      background: #1a1a1a;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      font-family: 'Courier New', monospace;
+    }
+
+    #device {
+      background: #2a2a2a;
+      border-radius: 24px;
+      padding: 28px 24px 36px;
+      box-shadow: 0 8px 40px rgba(0,0,0,0.7), inset 0 1px 0 rgba(255,255,255,0.08);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 20px;
+    }
+
+    #screen {
+      background: #8bac0f;
+      border: 3px solid #1a1a1a;
+      border-radius: 4px;
+      box-shadow: inset 0 0 12px rgba(0,0,0,0.3), 0 0 0 6px #3a3a3a;
+      position: relative;
+    }
+
+    canvas { display: block; image-rendering: pixelated; }
+
+    #overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      align-items: center;
+      background: rgba(139, 172, 15, 0.88);
+      color: #0f380f;
+      text-align: center;
+      gap: 10px;
+    }
+
+    #overlay h2 { font-size: 22px; font-weight: bold; letter-spacing: 2px; }
+    #overlay p  { font-size: 12px; line-height: 1.8; }
+    #overlay .score-display { font-size: 16px; font-weight: bold; margin-top: 4px; }
+
+    #overlay button {
+      margin-top: 10px;
+      background: #0f380f;
+      color: #8bac0f;
+      border: none;
+      padding: 8px 24px;
+      font-family: 'Courier New', monospace;
+      font-size: 13px;
+      font-weight: bold;
+      letter-spacing: 1px;
+      border-radius: 3px;
+      cursor: pointer;
+    }
+    #overlay button:hover { background: #306230; }
+    #overlay.hidden { display: none; }
+  </style>
+</head>
+<body>
+<div id="device">
+  <div id="screen">
+    <canvas id="c"></canvas>
+    <div id="overlay">
+      <h2>SNAKE</h2>
+      <p>Arrow keys or WASD to move<br>Eat the food, don't hit the walls</p>
+      <button id="startBtn">START</button>
+    </div>
+  </div>
+</div>
+
+<script>
+// ─── Constants ────────────────────────────────────────────────────────────────
+const COLS = 20, ROWS = 18, CELL = 22;
+const W = COLS * CELL, H = ROWS * CELL;
+const TICK = 130;
+const BULGE_SCALE = 1.45; // how much bigger the lump renders
+
+const COLOR = {
+  bg:       '#8bac0f',
+  gridLine: '#9bbc0f',
+  snake:    '#0f380f',
+  snakeEye: '#8bac0f',
+  food:     '#0f380f',
+  score:    '#0f380f',
+};
+
+// ─── Canvas ───────────────────────────────────────────────────────────────────
+const canvas = document.getElementById('c');
+canvas.width  = W;
+canvas.height = H;
+const ctx = canvas.getContext('2d');
+
+const overlay  = document.getElementById('overlay');
+const startBtn = document.getElementById('startBtn');
+
+// ─── Audio ────────────────────────────────────────────────────────────────────
+let audioCtx = null;
+
+function getAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  return audioCtx;
+}
+
+function playEat() {
+  const ac = getAudio();
+  const osc  = ac.createOscillator();
+  const gain = ac.createGain();
+  osc.connect(gain);
+  gain.connect(ac.destination);
+  osc.type = 'square';
+  osc.frequency.setValueAtTime(520, ac.currentTime);
+  osc.frequency.exponentialRampToValueAtTime(1040, ac.currentTime + 0.08);
+  gain.gain.setValueAtTime(0.12, ac.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + 0.12);
+  osc.start(ac.currentTime);
+  osc.stop(ac.currentTime + 0.12);
+}
+
+function playGameOver() {
+  const ac = getAudio();
+  // Four descending square-wave notes
+  [392, 330, 262, 196].forEach((freq, i) => {
+    const osc  = ac.createOscillator();
+    const gain = ac.createGain();
+    osc.connect(gain);
+    gain.connect(ac.destination);
+    osc.type = 'square';
+    osc.frequency.value = freq;
+    const t = ac.currentTime + i * 0.16;
+    gain.gain.setValueAtTime(0.10, t);
+    gain.gain.exponentialRampToValueAtTime(0.001, t + 0.13);
+    osc.start(t);
+    osc.stop(t + 0.14);
+  });
+}
+
+
+// ─── Game state ───────────────────────────────────────────────────────────────
+let snake, dir, nextDir, food, score, running;
+let pendingGrowths = 0; // segments queued to grow at tail
+let bulges = [];        // [{segIdx, arrivedAt}] visual lumps traveling the body
+
+let lastStepTime = 0;
+let stepInterval = null;
+let rafId = null;
+
+// ─── Init ─────────────────────────────────────────────────────────────────────
+function init() {
+  const midX = Math.floor(COLS / 2);
+  const midY = Math.floor(ROWS / 2);
+  snake   = [{x: midX, y: midY}, {x: midX-1, y: midY}, {x: midX-2, y: midY}];
+  dir     = {x: 1, y: 0};
+  nextDir = {x: 1, y: 0};
+  score   = 0;
+  running = true;
+  pendingGrowths = 0;
+  bulges  = [];
+  placeFood();
+}
+
+function placeFood() {
+  let pos;
+  do {
+    pos = {x: Math.floor(Math.random() * COLS), y: Math.floor(Math.random() * ROWS)};
+  } while (snake.some(s => s.x === pos.x && s.y === pos.y));
+  food = pos;
+}
+
+// ─── Step (game logic) ────────────────────────────────────────────────────────
+function step() {
+  dir = nextDir;
+  const head = {x: snake[0].x + dir.x, y: snake[0].y + dir.y};
+
+  if (head.x < 0 || head.x >= COLS || head.y < 0 || head.y >= ROWS) { end(); return; }
+  if (snake.some(s => s.x === head.x && s.y === head.y))            { end(); return; }
+
+  snake.unshift(head);
+  lastStepTime = performance.now();
+
+  // Advance all bulges one segment toward the tail
+  bulges.forEach(b => { b.segIdx++; b.arrivedAt = performance.now(); });
+
+  // A bulge that has reached the end of the snake exits → triggers delayed growth
+  const exiting = bulges.filter(b => b.segIdx >= snake.length);
+  bulges = bulges.filter(b => b.segIdx < snake.length);
+
+  // Each exiting bulge consumes one pending growth (don't pop = tail extends)
+  const growNow = Math.min(exiting.length, pendingGrowths);
+  pendingGrowths -= growNow;
+
+  // Also apply any normal immediate pending growths if no bulges are exiting for them
+  // (shouldn't happen in normal play, but guards edge cases)
+  if (pendingGrowths > 0) {
+    pendingGrowths--;
+    // don't pop
+  } else if (growNow === 0) {
+    snake.pop();
+  }
+
+  // Food collision
+  if (head.x === food.x && head.y === food.y) {
+    score++;
+    pendingGrowths++;
+    bulges.push({segIdx: 0, arrivedAt: performance.now()});
+    placeFood();
+    playEat();
+  }
+}
+
+// ─── Render (rAF loop) ────────────────────────────────────────────────────────
+function draw() {
+  const now = performance.now();
+  // How far between the last step and the next (0→1) — unused for movement
+  // but used to smoothly animate bulge size within the tick window
+  const tickAge = Math.min((now - lastStepTime) / TICK, 1);
+
+  // Background
+  ctx.fillStyle = COLOR.bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Grid
+  ctx.strokeStyle = COLOR.gridLine;
+  ctx.lineWidth = 0.4;
+  for (let x = 0; x <= COLS; x++) {
+    ctx.beginPath(); ctx.moveTo(x * CELL, 0); ctx.lineTo(x * CELL, H); ctx.stroke();
+  }
+  for (let y = 0; y <= ROWS; y++) {
+    ctx.beginPath(); ctx.moveTo(0, y * CELL); ctx.lineTo(W, y * CELL); ctx.stroke();
+  }
+
+  // Score
+  ctx.fillStyle = COLOR.score;
+  ctx.font = `bold ${CELL - 4}px 'Courier New'`;
+  ctx.textAlign = 'left';
+  ctx.fillText(String(score).padStart(4, '0'), 4, CELL - 6);
+
+  // Food (crosshair dot)
+  const fx = food.x * CELL, fy = food.y * CELL;
+  ctx.fillStyle = COLOR.food;
+  const dotSize = Math.floor(CELL * 0.28);
+  const dotOff  = Math.floor((CELL - dotSize) / 2);
+  ctx.fillRect(fx + dotOff, fy + dotOff, dotSize, dotSize);
+  const arm = Math.floor(CELL * 0.15);
+  ctx.fillRect(fx + dotOff - arm,           fy + dotOff + Math.floor(dotSize/2) - 1, arm, 2);
+  ctx.fillRect(fx + dotOff + dotSize,       fy + dotOff + Math.floor(dotSize/2) - 1, arm, 2);
+  ctx.fillRect(fx + dotOff + Math.floor(dotSize/2) - 1, fy + dotOff - arm,           2, arm);
+  ctx.fillRect(fx + dotOff + Math.floor(dotSize/2) - 1, fy + dotOff + dotSize,       2, arm);
+
+  // Snake segments
+  snake.forEach((seg, i) => {
+    // Find bulge at this index (if any) and compute its scale
+    const bulge = bulges.find(b => b.segIdx === i);
+    let scale = 1.0;
+    if (bulge) {
+      // arrivedAt is the timestamp when bulge first reached this segment (set each tick)
+      const age = now - bulge.arrivedAt;
+      const t   = Math.min(age / TICK, 1.0);
+      // Ease out: starts at BULGE_SCALE, returns to 1.0 by end of tick
+      scale = 1.0 + (BULGE_SCALE - 1.0) * (1.0 - t);
+    }
+
+    const baseSize = CELL - 4;
+    const drawSize = baseSize * scale;
+    const dx = seg.x * CELL + (CELL - drawSize) / 2;
+    const dy = seg.y * CELL + (CELL - drawSize) / 2;
+    const radius  = Math.max(2, 3 * scale);
+
+    ctx.fillStyle = COLOR.snake;
+    roundRect(ctx, dx, dy, drawSize, drawSize, radius);
+    ctx.fill();
+
+    // Eyes on head
+    if (i === 0) {
+      ctx.fillStyle = COLOR.snakeEye;
+      const eyeR = 2;
+      const sx = seg.x * CELL + 2, sy = seg.y * CELL + 2;
+      const sw = CELL - 4;
+      let e1, e2;
+      if      (dir.x ===  1) { e1={x:sx+sw-5, y:sy+4};    e2={x:sx+sw-5, y:sy+sw-6}; }
+      else if (dir.x === -1) { e1={x:sx+3,    y:sy+4};    e2={x:sx+3,    y:sy+sw-6}; }
+      else if (dir.y === -1) { e1={x:sx+4,    y:sy+3};    e2={x:sx+sw-6, y:sy+3};    }
+      else                   { e1={x:sx+4,    y:sy+sw-5}; e2={x:sx+sw-6, y:sy+sw-5}; }
+      ctx.beginPath(); ctx.arc(e1.x, e1.y, eyeR, 0, Math.PI*2); ctx.fill();
+      ctx.beginPath(); ctx.arc(e2.x, e2.y, eyeR, 0, Math.PI*2); ctx.fill();
+    }
+  });
+
+  if (running) rafId = requestAnimationFrame(draw);
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  r = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y,     x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x,     y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x,     y,     x + r, y);
+  ctx.closePath();
+}
+
+// ─── End / Start ──────────────────────────────────────────────────────────────
+function end() {
+  running = false;
+  clearInterval(stepInterval);
+  cancelAnimationFrame(rafId);
+  playGameOver();
+  draw(); // final frame
+
+  overlay.innerHTML = `
+    <h2>GAME OVER</h2>
+    <p class="score-display">Score: ${score}</p>
+    <p>Better luck next time</p>
+    <button id="startBtn">PLAY AGAIN</button>
+  `;
+  overlay.classList.remove('hidden');
+  document.getElementById('startBtn').addEventListener('click', startGame);
+}
+
+function startGame() {
+  overlay.classList.add('hidden');
+  clearInterval(stepInterval);
+  cancelAnimationFrame(rafId);
+
+  init();
+  lastStepTime = performance.now();
+  stepInterval = setInterval(step, TICK);
+  rafId = requestAnimationFrame(draw);
+}
+
+// ─── Input ────────────────────────────────────────────────────────────────────
+document.addEventListener('keydown', e => {
+  const map = {
+    ArrowUp:    {x:0,  y:-1},
+    ArrowDown:  {x:0,  y:1},
+    ArrowLeft:  {x:-1, y:0},
+    ArrowRight: {x:1,  y:0},
+    w: {x:0,  y:-1},
+    s: {x:0,  y:1},
+    a: {x:-1, y:0},
+    d: {x:1,  y:0},
+  };
+  const newDir = map[e.key];
+  if (!newDir) return;
+  if (newDir.x === -dir.x && newDir.y === -dir.y) return;
+  nextDir = newDir;
+  e.preventDefault();
+});
+
+startBtn.addEventListener('click', startGame);
+
+// Static green screen before first game
+ctx.fillStyle = COLOR.bg;
+ctx.fillRect(0, 0, W, H);
+</script>
+</body>
+</html>
